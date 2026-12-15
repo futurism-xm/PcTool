@@ -556,7 +556,8 @@ void TaskbarMonitorWindow::ShowContextMenu(POINT screenPoint) {
         MF_STRING | (settings_.AutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED),
         kAutoStartCommand, L"开机自动运行");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kExitCommand, L"退出 PcTool");
+    // A tab creates a separate shortcut column and widens the entire menu.
+    AppendMenuW(menu, MF_STRING, kExitCommand, L"退出 PcTool   v" PCTOOL_VERSION);
 
     contextMenu_ = menu;
     monitorMenu_ = monitorMenu;

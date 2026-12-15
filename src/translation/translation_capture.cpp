@@ -10,19 +10,33 @@ RECT SelectionRect(POINT a,POINT b,RECT bounds) {
 }
 struct TranslationCapture::Impl {
     HWND window{};capture::FrozenDesktop frozen;HBITMAP bitmap{};
+    HBITMAP buffer{}; // Same size as the frozen image for this capture.
     POINT first{},pointer{};bool dragging{};UINT dpi{96};ULONG_PTR gdiplus{};
     std::function<void(capture::Image)> complete;std::function<void()> canceled;
     Impl(){Gdiplus::GdiplusStartupInput input;Gdiplus::GdiplusStartup(&gdiplus,&input,nullptr);}
     ~Impl(){Close();if(gdiplus)Gdiplus::GdiplusShutdown(gdiplus);}
     int Dip(int n) const{return MulDiv(n,dpi,96);}
-    void Close(){dragging=false;if(window)DestroyWindow(window);window=nullptr;if(bitmap)DeleteObject(bitmap);bitmap=nullptr;frozen={};complete={};canceled={};}
+    void Close(){
+        dragging=false;
+        if(window)DestroyWindow(window);
+        window=nullptr;
+        if(buffer)DeleteObject(buffer);
+        if(bitmap)DeleteObject(bitmap);
+        buffer=bitmap=nullptr;
+        frozen={};complete={};canceled={};
+    }
     void Cancel(){auto callback=canceled;Close();if(callback)callback();}
     void Paint(HDC output){
         const int width=frozen.image.width,height=frozen.image.height;
+        if(!buffer)buffer=CreateCompatibleBitmap(output,width,height);
+        if(!buffer)return;
         HDC dc=CreateCompatibleDC(output),source=CreateCompatibleDC(output);
-        HBITMAP buffer=CreateCompatibleBitmap(output,width,height);
-        auto old=SelectObject(dc,buffer),oldSource=SelectObject(source,bitmap);
-        BitBlt(dc,0,0,width,height,source,0,0,SRCCOPY);
+        if(!dc||!source||!SelectObject(dc,buffer)||!SelectObject(source,bitmap)||
+           !BitBlt(dc,0,0,width,height,source,0,0,SRCCOPY)){
+            if(source)DeleteDC(source);
+            if(dc)DeleteDC(dc);
+            return;
+        }
         POINT screen=pointer;screen.x+=frozen.bounds.left;screen.y+=frozen.bounds.top;
         MONITORINFO monitor{sizeof(monitor)};GetMonitorInfoW(MonitorFromPoint(screen,MONITOR_DEFAULTTONEAREST),&monitor);
         RECT work=monitor.rcMonitor;OffsetRect(&work,-frozen.bounds.left,-frozen.bounds.top);
@@ -55,7 +69,7 @@ struct TranslationCapture::Impl {
             g.DrawLine(&pen,cx,y,cx,y+side);g.DrawLine(&pen,x,cy,x+side,cy);
         }
         BitBlt(output,0,0,width,height,dc,0,0,SRCCOPY);
-        SelectObject(source,oldSource);SelectObject(dc,old);DeleteObject(buffer);DeleteDC(source);DeleteDC(dc);
+        DeleteDC(source);DeleteDC(dc);
     }
     static LRESULT CALLBACK Proc(HWND w,UINT m,WPARAM wp,LPARAM lp){
         auto* self=reinterpret_cast<Impl*>(GetWindowLongPtrW(w,GWLP_USERDATA));

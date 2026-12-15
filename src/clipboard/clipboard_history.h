@@ -8,6 +8,7 @@
 struct ClipboardHistoryEntry {
     uint64_t id{};
     std::wstring text;
+    std::wstring summary;
 };
 class ClipboardHistoryModel {
 public:
@@ -23,6 +24,9 @@ public:
     ClipboardHistory();
     ~ClipboardHistory();
     bool Start();
+#ifdef PCTOOL_CLIPBOARD_FIXTURE
+    void AddFixtureText(std::wstring text);
+#endif
     void Show();
     void Shutdown();
 private:

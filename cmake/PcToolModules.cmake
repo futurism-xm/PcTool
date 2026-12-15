@@ -92,6 +92,7 @@ set(PCTOOL_MONITOR_SOURCES
 list(APPEND PCTOOL_CPP_SOURCES ${PCTOOL_MONITOR_SOURCES})
 list(APPEND PCTOOL_LOCAL_HEADERS
     src/monitor/system_monitor.h
+    src/monitor/network_traffic.h
     src/monitor/gpu_monitor.h
     src/monitor/monitor_trace.h
     src/monitor/taskbar_monitor_window.h

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <vector>
 #include "monitor/gpu_monitor.h"
+#include "monitor/network_traffic.h"
 
 struct SystemMetrics {
     double uploadBytesPerSecond{};
@@ -50,8 +51,7 @@ private:
     std::uint64_t previousIdleTime_{};
     std::uint64_t previousKernelTime_{};
     std::uint64_t previousUserTime_{};
-    std::uint64_t previousReceivedBytes_{};
-    std::uint64_t previousSentBytes_{};
+    network_traffic::Snapshot previousNetwork_;
     bool cpuInitialized_{};
     bool networkInitialized_{};
     std::chrono::steady_clock::time_point previousNetworkSample_;

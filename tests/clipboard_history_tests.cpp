@@ -1,4 +1,5 @@
 #include "clipboard/clipboard_history.h"
+#include "shared/ui/popup_controls.h"
 #include "system_tools/paint.h"
 #include <commctrl.h>
 #include <iostream>
@@ -6,6 +7,8 @@
 #include <algorithm>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <chrono>
+#include <cmath>
 static void Require(bool value,const char* message) { if(!value) throw std::runtime_error(message); }
 static void Pump(int ms) { const auto end=GetTickCount64()+ms; do { MSG m{}; while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(5); } while(GetTickCount64()<end); }
 static void Put(const std::wstring& text) {
@@ -24,7 +27,26 @@ static void Chord(WORD key) {
     inputs[2].ki.dwFlags=inputs[3].ki.dwFlags=KEYEVENTF_KEYUP;
     Require(SendInput(4,inputs,sizeof(INPUT))==4,"keyboard input"); Pump(100);
 }
+static void ShadowPixels(){
+    for(int dpi:{96,120,144,192}){
+        const int margin=MulDiv(14,dpi,96),radius=MulDiv(8,dpi,96);
+        const double sigma=margin/2.4;
+        for(SIZE size:{SIZE{31,38},SIZE{97,98},SIZE{720,579}}){
+            const int w=size.cx,h=size.cy;
+            std::vector<uint32_t> pixels(size_t(w)*h,0xfeed1234);
+            shared_ui::DrawPopupShadow(pixels.data(),w,h,margin,radius);
+            for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+                const double qx=std::abs(x+0.5-w/2.0)-(w/2.0-margin-radius);
+                const double qy=std::abs(y+0.5-h/2.0)-(h/2.0-margin-radius);
+                const double d=std::hypot(std::max(qx,0.0),std::max(qy,0.0))+std::min(std::max(qx,qy),0.0)-radius;
+                const auto alpha=d>=0?uint32_t(40.0*std::exp(-d*d/(2*sigma*sigma))):0u;
+                Require(pixels[size_t(y)*w+x]==(alpha<<24),"rounded shadow changed");
+            }
+        }
+    }
+}
 static void Core() {
+    ShadowPixels();
     ClipboardHistoryModel m; Require(!m.Add(L""),"ignore empty");
     for(int i=0;i<105;++i) m.Add(std::to_wstring(i));
     Require(m.Entries().size()==100 && m.Entries().back()->text==L"5","capacity and oldest eviction");
@@ -33,7 +55,27 @@ static void Core() {
     Require(!m.Add(value),"repeat at front");
     m.Add(L" 中文\r\nMixed TEXT \t"); Require(m.Entries().front()->text==L" 中文\r\nMixed TEXT \t","preserve original");
     Require(ClipboardHistoryModel::Summary(L"a\r\nb\nc\t")==L"a b c ","one-line summary");
-    m.Add(L"a"); m.Add(L"A"); m.Add(L"a "); Require(m.Entries()[2]->text==L"a","exact comparison");
+    ClipboardHistoryModel variants;
+    variants.Add(L"中文\r\nMixed TEXT");const auto firstId=variants.Entries().front()->id;
+    variants.Add(L"other");
+    const std::wstring latest=L"\ufeff中文\nMixed TEXT \r\n";
+    Require(variants.Add(latest)&&variants.Entries().size()==2&&variants.Entries().front()->id==firstId&&variants.Entries().front()->text==latest,"invisible clipboard differences duplicated a row or lost latest text");
+    Require(variants.Add(L"中文\rMixed TEXT")&&variants.Entries().size()==2&&variants.Entries().front()->text==L"中文\rMixed TEXT","front variant lost latest text");
+    variants.Add(L"中文\nMixed text");variants.Add(L"中文\nMixed  TEXT");variants.Add(L"中文 Mixed TEXT");
+    const std::wstring prefix(1100,L'x');variants.Add(prefix+L"a");variants.Add(prefix+L"b");
+    Require(variants.Entries().size()==7,"different case, internal spacing, line breaks or hidden suffix merged");
+    variants.Add(L"  中文\nMixed TEXT");variants.Add(L" ");variants.Add(L"\t");
+    Require(variants.Entries().size()==10,"indentation or whitespace snippets lost");
+    ClipboardHistoryModel edges;
+    edges.Add(L"\r");edges.Add(L"\n");edges.Add(L"\r\n");
+    Require(edges.Entries().size()==1 && edges.Entries().front()->text==L"\r\n","newline-only dedupe");
+    edges.Add(L"\r\nabc");edges.Add(L"\nabc\t");
+    Require(edges.Entries().size()==2,"leading line break variants");
+    const std::wstring large(262144,L'x');
+    edges.Add(large+L"ab");edges.Add(large+L"cb");edges.Add(large+L"cd");
+    edges.Add(large+L"ab\r\n");
+    Require(edges.Entries().size()==5 && edges.Entries().front()->text==large+L"ab\r\n",
+            "long common prefixes require full comparison and latest original text");
     std::cout<<"CLIPBOARD CORE PASS\n";
 }
 struct ClipboardRestore {
@@ -222,4 +264,54 @@ static void Ui() {
     Require(SendMessageW(GetDlgItem(window,101),LB_GETCOUNT,0,0)==1,"shutdown clears history"); history.Shutdown();
     std::cout<<"CLIPBOARD UI PASS: listener, retry, dedupe, copy, detail selection/scroll, DPI, outside click, shutdown\n";
 }
-int main(int argc,char** argv) { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); InitCommonControls(); try { if(argc>1 && std::string(argv[1])=="paint-test") { LaunchSystemPaint(nullptr); return 0; } if(argc>1) Ui(); else Core(); return 0; } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; } }
+// No listener, clipboard I/O or input injection. Use a separate desktop without
+// switching the input desktop, and exercise the real popup and its shadow.
+static void ResizeTest() {
+    const auto name=L"PcToolResize-"+std::to_wstring(GetCurrentProcessId());
+    struct Desktop {
+        HDESK original,isolated;
+        ~Desktop(){SetThreadDesktop(original);if(isolated)CloseDesktop(isolated);}
+    } desktop{GetThreadDesktop(GetCurrentThreadId()),CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr)};
+    Require(desktop.isolated&&SetThreadDesktop(desktop.isolated),"isolated desktop");
+    ClipboardHistory history;history.AddFixtureText(L"first");history.Show();Pump(60);
+    HWND w=FindWindowW(L"PcTool.ClipboardHistory",nullptr),list=GetDlgItem(w,101);
+    Require(list!=nullptr,"fixture popup");
+    ShowWindow(w,SW_SHOWNOACTIVATE);
+    Require(SetWindowPos(w,HWND_TOP,30,30,720,678,SWP_SHOWWINDOW|SWP_NOACTIVATE)!=FALSE,"show failed");
+    for(int i=0;i<27;++i)history.AddFixtureText(std::to_wstring(i)+L" 测试长文本 "+std::wstring(140,L'W'));
+    Require(SendMessageW(list,LB_GETCOUNT,0,0)==28,"synthetic history incomplete");
+    RECT r{30,30,750,708};SendMessageW(w,WM_DPICHANGED,MAKEWPARAM(144,144),reinterpret_cast<LPARAM>(&r));
+    HWND shadow=FindWindowW(L"PcTool.ClipboardShadow",nullptr);
+    std::cout<<"visible="<<IsWindowVisible(w)<<" shadow="<<IsWindowVisible(shadow)<<" screen="<<GetSystemMetrics(SM_CXSCREEN)<<"x"<<GetSystemMetrics(SM_CYSCREEN)<<std::endl;
+    SendMessageW(w,WM_NCLBUTTONDOWN,HTBOTTOMRIGHT,0);
+    std::vector<double> times;int stale=0;
+    for(int i=-6;i<60;++i){
+        int step=std::abs((i+6)%30-15);
+        const auto start=std::chrono::steady_clock::now();
+        Require(SetWindowPos(w,nullptr,30,30,980+step*28,700+step*16,SWP_NOZORDER|SWP_NOACTIVATE)!=FALSE,"resize failed");
+        if(GetUpdateRect(w,nullptr,FALSE)||GetUpdateRect(list,nullptr,FALSE))++stale;
+        RedrawWindow(w,nullptr,nullptr,RDW_ALLCHILDREN|RDW_UPDATENOW);GdiFlush();
+        if(i>=0)times.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+        RECT client{},child{};GetClientRect(w,&client);GetWindowRect(list,&child);
+        Require(child.right-child.left==client.right-36&&child.bottom-child.top==client.bottom-126,"list edge stale during drag");
+        RECT outer{};GetWindowRect(shadow,&outer);
+        Require(IsWindowVisible(shadow)&&outer.right-outer.left==client.right+42&&outer.bottom-outer.top==client.bottom+42,"shadow not tracking popup");
+        HDC dc=GetDC(w);
+        const auto title=GetPixel(dc,client.right-28,25),footer=GetPixel(dc,client.right-28,client.bottom-10);
+        ReleaseDC(w,dc);
+        Require(title==RGB(255,255,255)&&footer==RGB(255,255,255),"unpainted right or bottom margin");
+    }
+    SendMessageW(w,WM_LBUTTONUP,0,0);
+    std::sort(times.begin(),times.end());
+    std::cout<<"resize 144dpi count="<<times.size()<<" median_ms="<<times[30]<<" p95_ms="<<times[56]<<" pending_paints="<<stale<<std::endl;
+    Require(stale==0,"paint deferred past resize");
+    RECT start{},restored{};GetWindowRect(w,&start);
+    SendMessageW(w,WM_NCLBUTTONDOWN,HTTOPLEFT,0);
+    SetWindowPos(w,nullptr,50,40,900,600,SWP_NOZORDER|SWP_NOACTIVATE);
+    SendMessageW(w,WM_CANCELMODE,0,0);
+    GetWindowRect(w,&restored);
+    Require(EqualRect(&start,&restored)&&GetCapture()!=w,"cancel did not restore frame");
+    history.AddFixtureText(L"测试内容");history.AddFixtureText(L"separator");history.AddFixtureText(L"测试内容\r\n");
+    Require(SendMessageW(list,LB_GETCOUNT,0,0)==30,"list duplicated visually identical entry");
+}
+int main(int argc,char** argv) { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); InitCommonControls(); try { if(argc>1 && std::string(argv[1])=="paint-test") { LaunchSystemPaint(nullptr); return 0; } if(argc>1&&std::string(argv[1])=="resize-test")ResizeTest();else if(argc>1) Ui(); else Core(); return 0; } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; } }

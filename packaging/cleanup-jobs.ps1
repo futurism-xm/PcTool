@@ -295,7 +295,7 @@ function Stop-CleanupJobs([string]$Root,[string]$Namespace,[string]$ExceptJobId=
   $jobFile=Join-Path $directory.FullName 'job.json'
   if(Test-Path -LiteralPath $jobFile){
    Assert-CleanupSecurity $jobFile
-   $existing=Get-Content -LiteralPath $jobFile -Raw|ConvertFrom-Json
+   $existing=Get-Content -LiteralPath $jobFile -Raw -Encoding UTF8|ConvertFrom-Json
    if($existing.PSObject.Properties['RetiredRoot'] -and $existing.RetiredRoot -and (Get-JobPhysicalRoot $existing) -ne $Root){continue}
   }
   $job=[pscustomobject]@{Namespace=$Namespace;Root=$Root;TaskName=('Cleanup-'+$directory.Name);Id=$directory.Name.Substring($hash.Length+1)}

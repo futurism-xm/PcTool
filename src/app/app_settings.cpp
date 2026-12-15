@@ -12,7 +12,8 @@ void AppSettings::Load() {
     if(!std::filesystem::exists(path))return;
     if(GetPrivateProfileIntW(L"PcTool",L"Version",0,path.c_str())!=1)throw std::runtime_error("Unsupported settings version");
     auto read=[&](const wchar_t* name,DWORD fallback){return GetPrivateProfileIntW(L"PcTool",name,fallback,path.c_str());};
-    auto value=read(L"VisibleItems",visibleItems_);if(value&kAllMonitorItems)visibleItems_=value&kAllMonitorItems;
+    const auto visible=read(L"VisibleItems",visibleItems_)&kAllMonitorItems;
+    if(visible)visibleItems_=visible;
     autoStartEnabled_=read(L"AutoStart",autoStartEnabled_)!=0;
     startupSchema_=read(L"StartupSchema",0);
     translationEnabled_=read(L"TranslationEnabled",translationEnabled_)!=0;

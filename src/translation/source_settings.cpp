@@ -101,7 +101,7 @@ struct SourceSettings::Impl {
         window=CreateWindowExW(WS_EX_APPWINDOW,wc.lpszClassName,L"翻译源设置 · PcTool",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,mi.rcWork.left+20,mi.rcWork.top+20,1000,680,owner,nullptr,wc.hInstance,this);
         if(!window)winrt::throw_last_error();frame.Attach(window);dpi=GetDpiForWindow(window);if(font)DeleteObject(font);font=CreateFontW(-D(14),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
         WNDCLASSW lc{};lc.lpfnWndProc=ListProc;lc.hInstance=wc.hInstance;lc.lpszClassName=L"PcTool.TranslationSourceList";lc.hCursor=wc.hCursor;RegisterClassW(&lc);
-        list=CreateWindowExW(0,lc.lpszClassName,L"",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN,0,0,1,1,window,HMENU(List),wc.hInstance,this);
+        list=CreateWindowExW(0,lc.lpszClassName,L"",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN,0,0,1,1,window,HMENU(INT_PTR(List)),wc.hInstance,this);
         scroll.Create(window,Bar,[this](int value){offset=value;InvalidateRect(list,nullptr,FALSE);},RGB(247,247,247));
         auto control=[&](int id,const wchar_t* cls,const wchar_t* title,DWORD style){HWND w=CreateWindowExW(0,cls,title,WS_CHILD|WS_TABSTOP|style,0,0,1,1,window,HMENU(INT_PTR(id)),wc.hInstance,nullptr);SendMessageW(w,WM_SETFONT,reinterpret_cast<WPARAM>(font),FALSE);if(wcscmp(cls,L"BUTTON")==0)SetWindowSubclass(w,ButtonProc,1,0);return w;};
         for(const auto& label:labels)if(label.id!=Type)control(label.id,L"EDIT",L"",ES_AUTOHSCROLL);
@@ -137,14 +137,14 @@ struct SourceSettings::Impl {
                 if(i==selected||i==hover)Round(g,r,float(D(8)),Gdiplus::Color(255,i==selected?216:228,i==selected?216:228,i==selected?216:228));
                 RECT badge{r.left+D(8),r.top+D(12),r.left+D(40),r.top+D(44)};Round(g,badge,float(D(6)),Gdiplus::Color(255,255,255,255));RECT icon=badge;InflateRect(&icon,-D(5),-D(5));DrawSourceIcon(dc,sources[i].kind,icon);
                 text(sources[i].name,{r.left+D(48),r.top,r.right-D(55),r.bottom});RECT toggle{r.right-D(47),r.top+D(16),r.right-D(9),r.top+D(38)};Round(g,toggle,float(D(11)),sources[i].enabled?Gdiplus::Color(255,103,194,58):Gdiplus::Color(255,210,213,220));
-                const int x=sources[i].enabled?toggle.right-D(20):toggle.left+D(3);Gdiplus::SolidBrush white(Gdiplus::Color::White);g.FillEllipse(&white,float(x),float(toggle.top+D(3)),float(D(16)),float(D(16)));
+                const int x=sources[i].enabled?toggle.right-D(20):toggle.left+D(3);Gdiplus::SolidBrush white(Gdiplus::Color(255,255,255));g.FillEllipse(&white,float(x),float(toggle.top+D(3)),float(D(16)),float(D(16)));
             }
         }else{
             SetTextColor(dc,RGB(103,194,58));text(L"翻译源设置",{D(20),D(50),D(145),D(90)});SetTextColor(dc,RGB(65,68,73));Gdiplus::Pen line(Gdiplus::Color(255,222,225,230));g.DrawLine(&line,D(145),D(24),D(145),c.bottom-D(24));
             text(L"已添加的翻译源",{D(166),D(15),D(390),D(50)});
             const int right=D(416);RECT card{right,D(60),c.right-D(22),c.bottom-D(22)};Round(g,card,float(D(9)),Gdiplus::Color(255,237,237,237));
             if(!Selected())text(L"添加翻译源后，在这里填写并验证配置",{right+D(20),D(100),c.right-D(40),D(175)},DT_WORDBREAK);
-            else{for(const auto& [id,r]:fields){auto found=std::find_if(std::begin(labels),std::end(labels),[&](const auto& l){return l.id==id;});RECT label=r;label.right=label.left+D(100);text(found->text,label);if(id!=Type){RECT input{r.left+D(105),r.top,r.right-(id==Key?D(46):0),r.bottom};Round(g,input,float(D(5)),Gdiplus::Color::White);}}
+            else{for(const auto& [id,r]:fields){auto found=std::find_if(std::begin(labels),std::end(labels),[&](const auto& l){return l.id==id;});RECT label=r;label.right=label.left+D(100);text(found->text,label);if(id!=Type){RECT input{r.left+D(105),r.top,r.right-(id==Key?D(46):0),r.bottom};Round(g,input,float(D(5)),Gdiplus::Color(255,255,255));}}
                 RECT button{};GetWindowRect(Control(Verify),&button);MapWindowPoints(nullptr,window,reinterpret_cast<POINT*>(&button),2);text(L"验证短句：你好，世界。",{right+D(20),button.bottom+D(12),c.right-D(42),button.bottom+D(42)});
                 SetTextColor(dc,busy?RGB(96,98,102):RGB(87,139,49));text(status,{right+D(20),button.bottom+D(48),c.right-D(42),c.bottom-D(36)},DT_WORDBREAK);
             }
@@ -234,7 +234,7 @@ struct SourceSettings::Impl {
             Gdiplus::Graphics g(dc);g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             const bool green=d.CtlID==Verify,eye=d.CtlID==Reveal,hot=GetPropW(d.hwndItem,L"SourceButtonHot")!=nullptr;
             // Match the actual parent card at the rounded corners, not the page.
-            const BYTE background=green||eye?237:247;g.Clear(Gdiplus::Color(255,background,background,background));
+            const BYTE shade=green||eye?237:247;g.Clear(Gdiplus::Color(255,shade,shade,shade));
             const BYTE gray=(d.itemState&ODS_SELECTED)?215:hot?222:232;
             if(!eye||hot||(d.itemState&ODS_SELECTED))Round(g,d.rcItem,float(D(6)),green?(hot?Gdiplus::Color(255,86,171,46):Gdiplus::Color(255,103,194,58)):Gdiplus::Color(255,gray,gray,gray));
             const COLORREF ink=(d.itemState&ODS_DISABLED)?RGB(170,170,170):green?RGB(255,255,255):RGB(96,98,102);

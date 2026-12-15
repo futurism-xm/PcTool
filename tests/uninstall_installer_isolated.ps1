@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Binaries,[string]$Stage,[string]$Manifest,[switch]$WaitForAutomaticRetry)
+﻿param([Parameter(Mandatory=$true)][string]$Binaries,[string]$Stage,[string]$Manifest,[switch]$WaitForAutomaticRetry)
 $ErrorActionPreference='Stop'
 $project=Split-Path -Parent $PSScriptRoot
 $Binaries=[IO.Path]::GetFullPath($Binaries)
@@ -77,6 +77,9 @@ function Install-App($destination){
  $translationHash=if(Test-Path -LiteralPath $translation){(Get-FileHash -LiteralPath $translation).Hash}else{$null}
  $setup=Start-Process -FilePath "$base/Setup.exe" -ArgumentList @('/S',"/D=$destination") -WindowStyle Hidden -PassThru -Wait
  Check ($setup.ExitCode -eq 0) "Install failed: $($setup.ExitCode)"
+ $version=(Get-Item -LiteralPath "$destination/PcTool.exe").VersionInfo.ProductVersion
+ Check ($version -and (Get-Item -LiteralPath "$base/Setup.exe").VersionInfo.ProductVersion -eq $version) 'Setup version mismatch'
+ Check ((Read-Value $keys[0] "$namespace\Uninstall" 'DisplayVersion') -eq $version) 'Installed display version mismatch'
  Check (!(Test-Path (Join-Path $destination 'Data/settings.ini'))) 'Installer created legacy flat settings'
  Check (Test-Path "$destination/.pctool-managed-files.json") 'Installed inventory missing'
  foreach($dll in @('7-zip.dll','7-zip32.dll')){Check ((Get-FileHash "$destination/modules/archive/$dll").Hash -eq (Get-FileHash "$Stage/modules/archive/$dll").Hash) 'Installed extension hash mismatch'}
@@ -126,7 +129,7 @@ function Wait-Cleanup($destination,[bool]$automatic){
  $store=Get-CleanupStore $cleanupNamespace
  $watch=[Diagnostics.Stopwatch]::StartNew()
  for($i=0;$i -lt 360;$i++){
-  $jobs=@();if(Test-Path $store){$jobs=@(Get-ChildItem -LiteralPath $store -Filter job.json -Recurse|ForEach-Object {Get-Content -LiteralPath $_.FullName -Raw|ConvertFrom-Json}|Where-Object {$_.Root -eq $destination})}
+  $jobs=@();if(Test-Path $store){$jobs=@(Get-ChildItem -LiteralPath $store -Filter job.json -Recurse|ForEach-Object {Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8|ConvertFrom-Json}|Where-Object {$_.Root -eq $destination})}
   if(!$jobs.Count){return $watch.Elapsed.TotalSeconds}
   if(!$automatic -and $i % 10 -eq 0){$scheduler=Open-CleanupScheduler $cleanupNamespace;foreach($job in $jobs){try{[void]$scheduler.Folder.GetTask($job.TaskName).Run($null)}catch{}}}
   Start-Sleep -Seconds 1
@@ -138,7 +141,7 @@ function Wait-FirstDeferredAttempt($destination){
  # then release it, so completion must come from the real five-minute trigger.
  $store=Get-CleanupStore $cleanupNamespace
  for($i=0;$i -lt 40;$i++){
-  $jobs=@(Get-ChildItem -LiteralPath $store -Filter job.json -Recurse|ForEach-Object {Get-Content -LiteralPath $_.FullName -Raw|ConvertFrom-Json}|Where-Object {$_.Root -eq $destination})
+  $jobs=@(Get-ChildItem -LiteralPath $store -Filter job.json -Recurse|ForEach-Object {Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8|ConvertFrom-Json}|Where-Object {$_.Root -eq $destination})
   if($jobs.Count -eq 1){
    $scheduler=Open-CleanupScheduler $cleanupNamespace
    $task=$scheduler.Folder.GetTask($jobs[0].TaskName)
@@ -211,7 +214,7 @@ try{
  Uninstall-App $destination 'retired-root'
  Check (!(Test-Path -LiteralPath $destination)) 'Mapped DLL left original installation directory behind'
  Check-Host $mapped64;Check-Host $mapped32
- $jobs=@(Get-ChildItem -LiteralPath (Get-CleanupStore $cleanupNamespace) -Filter job.json -Recurse|ForEach-Object {Get-Content -LiteralPath $_.FullName -Raw|ConvertFrom-Json}|Where-Object {$_.Root -eq $destination})
+ $jobs=@(Get-ChildItem -LiteralPath (Get-CleanupStore $cleanupNamespace) -Filter job.json -Recurse|ForEach-Object {Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8|ConvertFrom-Json}|Where-Object {$_.Root -eq $destination})
  Check ($jobs.Count -eq 1) 'Retired cleanup record missing'
  $retired=Get-JobPhysicalRoot $jobs[0]
  Check ($retired -ne $destination -and (Test-Path "$retired/.pctool-uninstalling")) 'Retired uninstall state missing'
@@ -222,9 +225,23 @@ try{
  Uninstall-App $destination 'retired-root-new'
  Check (!(Test-Path -LiteralPath $destination)) 'Reinstalled application did not uninstall cleanly'
  'PASS mapped x64/x86 DLLs retire out of original directory; hosts survive; detached cleanup preserves reinstall'
- $destination=[IO.Path]::GetFullPath((Join-Path $base 'clean-root app 中文'));$destinations+=,$destination
- Install-App $destination
- Uninstall-App $destination 'clean-root'
+ $destination=[IO.Path]::GetFullPath((Join-Path $base 'clean-root app 工具箱'));$destinations+=,$destination
+ # Keep an existing lock alive with the access a SYSTEM worker allows.
+ $lockName=Get-CleanupLockName $destination $cleanupNamespace
+ $created=$false
+ $lock=[Threading.Mutex]::new($false,$lockName,[ref]$created)
+ try{
+  Check $created 'Test mutex already exists'
+  $acl=[Security.AccessControl.MutexSecurity]::new()
+  $acl.AddAccessRule([Security.AccessControl.MutexAccessRule]::new(
+   [Security.Principal.WindowsIdentity]::GetCurrent().User,'Synchronize,Modify','Allow'))
+  if($PSVersionTable.PSEdition -eq 'Core'){
+   [System.Threading.ThreadingAclExtensions]::SetAccessControl($lock,$acl)
+  }else{$lock.SetAccessControl($acl)}
+  Install-App $destination
+  Uninstall-App $destination 'clean-root'
+  'PASS install and uninstall share an existing sync/modify-only mutex'
+ }finally{$lock.Dispose()}
  [void](Wait-Cleanup $destination $false)
  Check (!(Test-Path -LiteralPath $destination)) 'Empty installation root survived normal uninstall'
  'PASS unlocked uninstall removes every generated file and the installation root'

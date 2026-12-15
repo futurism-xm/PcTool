@@ -1081,16 +1081,14 @@ bool ScreenshotOverlay::CaptureDesktop() {
     }
 
     HGDIOBJ previous = SelectObject(memory, desktopBitmap);
-    const BOOL copied = BitBlt(memory, 0, 0, virtualWidth, virtualHeight,
+    // Paint initializes every dirty rectangle from this single frozen frame.
+    // The back buffer never needs a second read from the live desktop.
+    const BOOL copied = previous && BitBlt(memory, 0, 0, virtualWidth, virtualHeight,
         screen, virtualLeft, virtualTop, SRCCOPY | CAPTUREBLT);
-    SelectObject(memory, backBufferBitmap);
-    const BOOL backBufferCopied = BitBlt(memory, 0, 0,
-        virtualWidth, virtualHeight, screen, virtualLeft, virtualTop,
-        SRCCOPY | CAPTUREBLT);
-    SelectObject(memory, previous);
+    if (previous) SelectObject(memory, previous);
     DeleteDC(memory);
     ReleaseDC(nullptr, screen);
-    if (!copied || !backBufferCopied) {
+    if (!copied) {
         DeleteObject(desktopBitmap);
         DeleteObject(backBufferBitmap);
         return false;
@@ -1630,10 +1628,21 @@ void ScreenshotOverlay::Paint() {
     }
     HGDIOBJ previousTargetBitmap = SelectObject(target, backBufferBitmap_);
     HGDIOBJ previousSourceBitmap = SelectObject(source, desktopBitmap_);
+    if (!previousTargetBitmap || !previousSourceBitmap) {
+        DeleteDC(source);
+        DeleteDC(target);
+        EndPaint(window_, &paint);
+        return;
+    }
     const int targetPaintState = SaveDC(target);
     IntersectClipRect(target, paint.rcPaint.left, paint.rcPaint.top,
         paint.rcPaint.right, paint.rcPaint.bottom);
-    BitBlt(target, 0, 0, virtualWidth_, virtualHeight_, source, 0, 0, SRCCOPY);
+    if (!BitBlt(target, 0, 0, virtualWidth_, virtualHeight_, source, 0, 0, SRCCOPY)) {
+        DeleteDC(source);
+        DeleteDC(target);
+        EndPaint(window_, &paint);
+        return;
+    }
 
     if (editingPinned_ && pinnedWindowToUpdate_ &&
         IsWindow(pinnedWindowToUpdate_)) {

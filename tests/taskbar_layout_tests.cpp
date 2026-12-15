@@ -72,12 +72,33 @@ struct TaskbarLayoutTest {
         }
         return DefWindowProcW(w,m,wp,lp);
     }
-    static void RunMenu() {
+    static void RunMenu(bool versionOnly=false) {
         AppSettings settings; auto instance=GetModuleHandleW(nullptr);
         TaskbarMonitorWindow monitor(instance,settings);
         WNDCLASSW wc{}; wc.hInstance=instance; wc.lpfnWndProc=MenuController; wc.lpszClassName=L"PcTool.MenuTest"; RegisterClassW(&wc);
         HWND owner=CreateWindowExW(0,wc.lpszClassName,L"PcTool menu input test",WS_OVERLAPPEDWINDOW,100,100,500,400,nullptr,nullptr,instance,nullptr);
         ShowWindow(owner,SW_SHOW); SetForegroundWindow(owner); monitor.controller_=owner;
+        if(versionOnly) {
+            menuFailure=true;
+            SetTimer(owner,5,200,[](HWND w,UINT,UINT_PTR id,DWORD){
+                KillTimer(w,id);
+                if(auto* active=TaskbarMonitorWindow::activeMenuOwner_) {
+                    HMENU menu=active->contextMenu_;
+                    const int last=GetMenuItemCount(menu)-1;
+                    wchar_t text[128]{};
+                    GetMenuStringW(menu,last,text,128,MF_BYPOSITION);
+                    menuFailure=GetMenuItemID(menu,last)!=4202 ||
+                        (GetMenuState(menu,last,MF_BYPOSITION)&(MF_DISABLED|MF_GRAYED|MF_OWNERDRAW)) ||
+                        wcscmp(text,L"退出 PcTool   v" PCTOOL_VERSION)!=0;
+                }
+                EndMenu();
+            });
+            monitor.ShowContextMenu({200,200});
+            DestroyWindow(owner);monitor.controller_=nullptr;
+            if(menuFailure)throw std::runtime_error("Missing exit command or wrong menu version");
+            std::cout<<"PASS native exit row v" PCTOOL_VERSION "\n";
+            return;
+        }
         if(!RegisterHotKey(owner,81,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F9)) throw std::runtime_error("Menu test hotkey unavailable");
         SetTimer(owner,1,200,nullptr); monitor.ShowContextMenu({200,200}); KillTimer(owner,1);
         Key(VK_F9,true); Key(VK_MENU,true); Key(VK_CONTROL,true);
@@ -202,6 +223,6 @@ struct TaskbarLayoutTest {
 };
 int main(int argc,char** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    try { if(argc>1 && std::string(argv[1])=="--layout-only") TaskbarLayoutTest::Run(true); else if(argc>1) TaskbarLayoutTest::RunMenu(); else TaskbarLayoutTest::Run(); return 0; }
+    try { if(argc>1 && std::string(argv[1])=="--layout-only") TaskbarLayoutTest::Run(true); else if(argc>1) TaskbarLayoutTest::RunMenu(std::string(argv[1])=="--menu-version"); else TaskbarLayoutTest::Run(); return 0; }
     catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

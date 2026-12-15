@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 SystemMonitor::SystemMonitor() {
     SYSTEM_INFO systemInfo{};
@@ -106,35 +107,35 @@ void SystemMonitor::SampleMemory() {
 void SystemMonitor::SampleNetwork() {
     MIB_IF_TABLE2* table = nullptr;
     if (GetIfTable2(&table) != NO_ERROR || !table) {
+        // Do not keep displaying the last rate or attribute an unobserved
+        // interval to adapters when the next successful sample arrives.
+        previousNetwork_.clear();
+        networkInitialized_ = false;
+        metrics_.downloadBytesPerSecond = metrics_.uploadBytesPerSecond = 0;
         return;
     }
 
-    std::uint64_t received = 0;
-    std::uint64_t sent = 0;
+    std::unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> release(table, FreeMibTable);
+    network_traffic::Snapshot current;
     for (ULONG index = 0; index < table->NumEntries; ++index) {
         const MIB_IF_ROW2& row = table->Table[index];
         if (row.OperStatus != IfOperStatusUp || row.Type == IF_TYPE_SOFTWARE_LOOPBACK) {
             continue;
         }
-        received += row.InOctets;
-        sent += row.OutOctets;
+        current.emplace(row.InterfaceLuid.Value, network_traffic::Counters{row.InOctets, row.OutOctets});
     }
-    FreeMibTable(table);
 
     const auto now = std::chrono::steady_clock::now();
     if (networkInitialized_) {
         const double seconds = std::chrono::duration<double>(now - previousNetworkSample_).count();
-        const std::uint64_t receivedDelta =
-            received >= previousReceivedBytes_ ? received - previousReceivedBytes_ : 0;
-        const std::uint64_t sentDelta = sent >= previousSentBytes_ ? sent - previousSentBytes_ : 0;
+        const auto delta = network_traffic::Delta(previousNetwork_, current);
         if (seconds > 0.0) {
-            metrics_.downloadBytesPerSecond = static_cast<double>(receivedDelta) / seconds;
-            metrics_.uploadBytesPerSecond = static_cast<double>(sentDelta) / seconds;
+            metrics_.downloadBytesPerSecond = static_cast<double>(delta.received) / seconds;
+            metrics_.uploadBytesPerSecond = static_cast<double>(delta.sent) / seconds;
         }
     }
 
-    previousReceivedBytes_ = received;
-    previousSentBytes_ = sent;
+    previousNetwork_ = std::move(current);
     previousNetworkSample_ = now;
     networkInitialized_ = true;
 }

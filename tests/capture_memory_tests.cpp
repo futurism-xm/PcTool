@@ -41,8 +41,29 @@ void CaptureMemoryTests(bool enforce) {
     }
     if(enforce && (MemorySample("screenshot_cancel_10")>screenshotWarm+8*1048576ull || GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS)>screenshotGdi+2))throw std::runtime_error("Screenshot capture resources accumulate");
     translation::TranslationCapture selection;
-    for(int i=0;i<10;++i){if(!selection.Start([](capture::Image){},[]{}))throw std::runtime_error("Translation capture failed");PumpMemoryTest(40);selection.Cancel();PumpMemoryTest(40);}
-    MemorySample("translation_capture_cancel_10");
+    SIZE_T translationWarm=0;
+    DWORD translationGdi=0;
+    for(int i=0;i<10;++i){
+        if(!selection.Start([](capture::Image){},[]{}))throw std::runtime_error("Translation capture failed");
+        PumpMemoryTest(40);
+        auto popup=FindWindowW(L"PcTool.TranslationCapture",nullptr);
+        DWORD pid{};
+        if(!popup || !GetWindowThreadProcessId(popup,&pid) || pid!=GetCurrentProcessId())
+            throw std::runtime_error("Translation capture window missing");
+        for(int step=0;step<3;++step){
+            SendMessageW(popup,WM_MOUSEMOVE,0,MAKELPARAM(100+step*8,120));
+            UpdateWindow(popup);
+        }
+        selection.Cancel();PumpMemoryTest(40);
+        if(i==4){
+            translationWarm=MemorySample("translation_capture_cancel_5");
+            translationGdi=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
+        }
+    }
+    const auto translationFinal=MemorySample("translation_capture_cancel_10");
+    if(enforce && (translationFinal>translationWarm+8*1048576ull ||
+                  GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS)>translationGdi+2))
+        throw std::runtime_error("Translation capture resources accumulate");
     SIZE_T firstIdle=0;
     for(int i=0;i<4;++i){
         const auto start=GetTickCount64();

@@ -1,11 +1,11 @@
-param([Parameter(Mandatory=$true)][string]$Binaries,[Parameter(Mandatory=$true)][string]$Runtime,[string]$Output)
+﻿param([Parameter(Mandatory=$true)][string]$Binaries,[Parameter(Mandatory=$true)][string]$Runtime,[string]$Output)
 $ErrorActionPreference='Stop'
 $project=Split-Path -Parent $PSScriptRoot
 . (Join-Path $project 'packaging/cleanup-jobs.ps1')
 $namespace='PcToolTest-'+[guid]::NewGuid().ToString('N')
 if(!$Output){$Output=Join-Path $project ('out/uninstall-mapped-tests/'+$namespace)}
 $base=[IO.Path]::GetFullPath($Output)
-$root=Join-Path $base ($namespace+' app 中文')
+$root=Join-Path $base ($namespace+' app 工具箱')
 New-Item -ItemType Directory -Path "$root/modules/archive" -Force|Out-Null
 Copy-Item -LiteralPath "$Runtime/7-zip.dll" -Destination "$root/modules/archive/7-zip.dll"
 [IO.File]::WriteAllText("$root/PcTool.exe",'fixture')
@@ -76,7 +76,16 @@ try{
 }finally{
  if($hostProcess -and !$hostProcess.HasExited){[IO.File]::WriteAllText((Join-Path $base 'cached.release'),'release');[void]$hostProcess.WaitForExit(5000)}
  if($lateHost -and !$lateHost.HasExited){[IO.File]::WriteAllText((Join-Path $base 'late.release'),'release');[void]$lateHost.WaitForExit(5000)}
- Stop-CleanupJobs $root $namespace
- if($held){$mutex.ReleaseMutex()};$mutex.Dispose()
+ try{Stop-CleanupJobs $root $namespace}
+ finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+ $scheduler=Open-CleanupScheduler $namespace
+ if($scheduler -and !$scheduler.Folder.GetTasks(1).Count -and !$scheduler.Folder.GetFolders(0).Count){
+  $scheduler.Service.GetFolder('\').DeleteFolder($namespace,0)
+ }
+ $store=Get-CleanupStore $namespace
+ if((Test-Path -LiteralPath $store) -and !(Get-ChildItem -LiteralPath $store -Force)){
+  [IO.Directory]::Delete($store,$false)
+  [IO.Directory]::Delete((Split-Path -Parent $store),$false)
+ }
 }
 exit 0

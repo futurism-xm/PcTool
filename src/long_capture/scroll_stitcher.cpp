@@ -80,17 +80,29 @@ std::vector<BandMotion> MatchVerticalBands(const Image& a,const Image& b,RECT bo
 Match Detect(const Image& a,const Image& b,RECT bounds,std::optional<POINT> anchor) {
     int ambiguousBands=0;const auto bands=MatchVerticalBands(a,b,bounds,ambiguousBands);
     Match match;match.ambiguous=ambiguousBands>=2;if(bands.empty())return match;
-    int chosen=0;double bestVote=-1;
+    auto distance=[&](const BandMotion& v){
+        if(!anchor)return 0;
+        return std::max({v.left-int(anchor->x),int(anchor->x)-v.right+1,0})+
+               std::max({v.top-int(anchor->y),int(anchor->y)-v.bottom+1,0});
+    };
+    // Two neighboring bands at the pointer can identify a small viewport
+    // even when a much larger, independent feed moves in the same frame.
+    const int reach=2*std::max<int>(8,(bounds.right-bounds.left)/64);
+    int chosen=0;double bestVote=-1,bestLocalVote=-1;
     for(size_t i=0;i<bands.size();++i){
-        double vote=0;
+        double vote=0,localVote=0;int nearby=0;
         for(const auto& v:bands)if(v.shift==bands[i].shift){
-            double proximity=1;
-            if(anchor){const int dx=std::max({v.left-int(anchor->x),int(anchor->x)-v.right,0});const int dy=std::max({v.top-int(anchor->y),int(anchor->y)-v.bottom,0});proximity=1.0/(1.0+double(dx+dy)/100);}
-            vote+=std::min(v.weight,2000)*proximity;
+            const int d=distance(v);
+            vote+=std::min(v.weight,2000)/(1.0+d/100.0);
+            if(anchor&&d<=reach){++nearby;localVote+=1.0/(1+d);}
         }
-        if(vote>bestVote){bestVote=vote;chosen=int(i);}
+        if(nearby<2)localVote=0;
+        if(localVote>bestLocalVote||(localVote==bestLocalVote&&vote>bestVote)){
+            bestLocalVote=localVote;bestVote=vote;chosen=int(i);
+        }
     }
-    if(anchor){const int shift=bands[chosen].shift;int distance=INT_MAX;for(size_t i=0;i<bands.size();++i)if(bands[i].shift==shift){const auto& v=bands[i];const int d=std::max({v.left-int(anchor->x),int(anchor->x)-v.right,0})+std::max({v.top-int(anchor->y),int(anchor->y)-v.bottom,0});if(d<distance){distance=d;chosen=int(i);}}}
+    if(anchor)for(size_t i=0;i<bands.size();++i)
+        if(bands[i].shift==bands[chosen].shift&&distance(bands[i])<distance(bands[chosen]))chosen=int(i);
     const auto& seed=bands[chosen];RECT r{seed.left,seed.top,seed.right,seed.bottom};int count=0;double error=0;
     // Separate adjacent panels at a stationary border/background gutter. Blank
     // padding matching the body's own background does not split text columns.
@@ -113,7 +125,17 @@ Match Detect(const Image& a,const Image& b,RECT bounds,std::optional<POINT> anch
     if(count<2||r.right-r.left<12)return match;
     // Refine the changed edges at pixel resolution, including the remainder of
     // sampled bands. This retains exact edges on textured source images.
-    auto columnChanged=[&](int x){int n=0;for(int y=r.top;y<r.bottom;y+=2)if(Delta(a.pixels[size_t(y)*a.width+x],b.pixels[size_t(y)*b.width+x])>10)++n;return n>=3;};
+    auto columnChanged=[&](int x){
+        int changes=0,overlap=0,bad=0;
+        for(int y=r.top;y<r.bottom;y+=2){
+            const auto pixel=b.pixels[size_t(y)*b.width+x];
+            if(Delta(a.pixels[size_t(y)*a.width+x],pixel)>10)++changes;
+            if(y+seed.shift<r.top||y+seed.shift>=r.bottom)continue;
+            ++overlap;
+            if(Delta(a.pixels[size_t(y+seed.shift)*a.width+x],pixel)>16)++bad;
+        }
+        return changes>=3&&overlap&&bad<=overlap/10;
+    };
     while(r.left>bounds.left&&columnChanged(r.left-1))--r.left;
     while(r.right<bounds.right&&columnChanged(r.right))++r.right;
     // Extend through blank padding, stopping at fixed text/borders rather than
@@ -196,6 +218,7 @@ Match Detect(const Image& a,const Image& b,RECT bounds,std::optional<POINT> anch
         for(int x=r.left;x<std::min<int>(r.right,r.left+edgeWidth);++x){const auto e=columnEvidence(x);if(e.first>=4&&e.second>12){leftBad=std::max(leftBad,x);++leftCount;}}
         if(leftCount>=2){r.left=leftBad+1;while(r.left<r.right-12){const auto e=columnEvidence(r.left);if((e.first>=4&&e.second<5)||!rail(r.left))break;++r.left;}}
     }
+    if(r.right-r.left<12)return match;
     match={r,seed.shift,std::clamp(1-error/count/6,0.0,1.0),true};return match;
 }
 uint32_t SideColor(const Image& image,RECT side){
@@ -217,6 +240,31 @@ uint32_t Background(const Image& image,int x,RECT region,uint32_t fallback,Backg
     int same=0,n=0;for(int y=region.top;y<region.bottom;y+=std::max(1,int(region.bottom-region.top)/101)){++n;if(Delta(color,image.pixels[size_t(y)*image.width+x])<6)++same;}
     return same>=n*95/100?color:fallback;
 }
+}
+// Check against the rows that will actually remain in the output. On a
+// direction change the join can be in an older strip, outside previous_.
+bool ScrollStitcher::OverlapMatches(const Image& frame,RECT body,int nextY)const{
+    const int width=body.right-body.left,height=body.bottom-body.top;
+    const int knownEnd=locked_?maxY_:height;
+    const int begin=std::max(nextY,minY_),end=std::min(nextY+height,knownEnd);
+    if(end-begin<16)return false;
+    const int stride=std::max(1,width/256);
+    const int columns=(width+stride-1)/stride;
+    int mismatches=0,brokenRows=0;
+    for(int y=begin;y<end;++y){
+        const auto* saved=locked_?FindRow(body.top+y-minY_).body:
+            first_.pixels.data()+size_t(body.top+y)*first_.width+body.left;
+        const auto* current=frame.pixels.data()+size_t(body.top+y-nextY)*frame.width+body.left;
+        int bad=0;
+        for(int x=0;x<width;x+=stride)if(Delta(saved[x],current[x])>24)++bad;
+        mismatches+=bad;
+        // A short reflow across the seam is easily diluted by a tall viewport.
+        // Ignore isolated raster noise, but never splice several torn rows.
+        const bool nearJoin=(nextY<minY_&&y-begin<16)||(nextY+height>knownEnd&&end-y<=16);
+        brokenRows=nearJoin&&bad>columns/10?brokenRows+1:0;
+        if(brokenRows>=3)return false;
+    }
+    return mismatches<=int64_t(columns)*(end-begin)/10;
 }
 StitchResult ScrollStitcher::Push(const Image& frame,std::optional<POINT> anchor) {
     analysis_={StitchResult::Unchanged,region_,0,0,locked_};
@@ -277,10 +325,12 @@ StitchResult ScrollStitcher::Push(const Image& frame,std::optional<POINT> anchor
     }
     analysis_.displacement=match.shift;analysis_.confidence=match.confidence;
     const RECT body=locked_?region_:match.region;
+    if(anchor&&!PtInRect(&body,*anchor))return result(StitchResult::RegionChanged);
     const int bodyHeight=body.bottom-body.top;
     if(std::abs(match.shift)>=bodyHeight)return result(StitchResult::Unmatched);
     const int nextY=currentY_+match.shift,nextMin=std::min(minY_,nextY),nextMax=std::max(locked_?maxY_:bodyHeight,nextY+bodyHeight);
     if(uint64_t(first_.height+nextMax-nextMin-bodyHeight)*first_.width*4>budget_)return result(StitchResult::Limit);
+    if(!OverlapMatches(frame,body,nextY))return result(StitchResult::Unmatched);
     if(!locked_){
         region_=match.region;locked_=true;maxY_=viewportHeight_=bodyHeight;background_.resize(first_.width);
         if(region_.bottom<first_.height)footer_=first_.Crop(0,region_.bottom,first_.width,first_.height-region_.bottom);
@@ -325,7 +375,8 @@ Image ScrollStitcher::Flatten()const{
     }return out;
 }
 Image ScrollStitcher::Preview(int maxWidth,int maxHeight)const{
-    if(first_.Empty())return {};const double scale=std::min({1.0,double(maxWidth)/Width(),double(maxHeight)/Height()});Image out(std::max(1,int(Width()*scale)),std::max(1,int(Height()*scale)));
+    if(first_.Empty()||maxWidth<=0||maxHeight<=0)return {};
+    const double scale=std::min({1.0,double(maxWidth)/Width(),double(maxHeight)/Height()});Image out(std::max(1,int(Width()*scale)),std::max(1,int(Height()*scale)));
     std::vector<int> columns(out.width);for(int x=0;x<out.width;++x)columns[x]=std::min(Width()-1,int(x/scale));
     for(int y=0;y<out.height;++y){const auto row=FindRow(std::min(Height()-1,int(y/scale)));auto* target=out.pixels.data()+size_t(y)*out.width;
         for(int x=0;x<out.width;++x){const int source=columns[x];target[x]=row.body&&source>=region_.left&&source<region_.right?row.body[source-region_.left]:row.sides[source];}

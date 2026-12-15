@@ -6,16 +6,54 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <algorithm>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 
+namespace {
+// Compare the complete text, never the truncated, single-line list label.
+// Preserve indentation and whitespace-only snippets (e.g. a copied tab).
+std::wstring_view ComparableText(std::wstring_view text) {
+    const auto last=text.find_last_not_of(L" \t\r\n\u00a0\u200b\ufeff");
+    if(last==text.npos)return text;
+    const auto first=text.find_first_not_of(L"\ufeff\u200b");
+    return text.substr(first,last-first+1);
+}
+bool SameText(std::wstring_view a,std::wstring_view b) {
+    // Reject differing endpoints before walking a potentially huge common
+    // prefix. CR, LF and CRLF must still compare as one logical newline.
+    auto normalized=[](wchar_t c){return c==L'\r'?L'\n':c;};
+    if(a.empty()||b.empty())return a.empty()&&b.empty();
+    if(normalized(a.front())!=normalized(b.front()) ||
+       normalized(a.back())!=normalized(b.back()))return false;
+    auto next=[](std::wstring_view& s) {
+        const wchar_t c=s.front();
+        s.remove_prefix(1);
+        if(c!=L'\r')return c;
+        if(!s.empty()&&s.front()==L'\n')s.remove_prefix(1);
+        return L'\n';
+    };
+    while(!a.empty()&&!b.empty())if(next(a)!=next(b))return false;
+    return a.empty()&&b.empty();
+}
+}
 bool ClipboardHistoryModel::Add(std::wstring text) {
     if(text.empty()) return false;
-    auto found=std::find_if(entries_.begin(),entries_.end(),[&](const auto& e){return e->text==text;});
-    if(found==entries_.begin() && found!=entries_.end()) return false;
-    std::shared_ptr<const ClipboardHistoryEntry> entry;
-    if(found!=entries_.end()) { entry=*found; entries_.erase(found); }
-    else entry=std::make_shared<ClipboardHistoryEntry>(ClipboardHistoryEntry{nextId_++,std::move(text)});
-    entries_.insert(entries_.begin(),std::move(entry));
+    const auto key=ComparableText(text);
+    auto found=std::find_if(entries_.begin(),entries_.end(),[&](const auto& e){
+        return SameText(ComparableText(e->text),key);
+    });
+    auto makeEntry=[&](uint64_t id){
+        auto summary=Summary(text);
+        return std::make_shared<ClipboardHistoryEntry>(ClipboardHistoryEntry{id,std::move(text),std::move(summary)});
+    };
+    if(found!=entries_.end()) {
+        if((*found)->text!=text)*found=makeEntry((*found)->id);
+        else if(found==entries_.begin()) return false;
+        std::rotate(entries_.begin(),found,found+1);
+        return true;
+    }
+    entries_.insert(entries_.begin(),makeEntry(nextId_++));
     if(entries_.size()>100) entries_.pop_back();
     return true;
 }
@@ -41,16 +79,52 @@ void RoundFill(HDC dc,RECT r,float radius,COLORREF color) {
     Gdiplus::SolidBrush brush(Gdiplus::Color(255,GetRValue(color),GetGValue(color),GetBValue(color))); g.FillPath(&brush,&path);
 }
 void Fill(HDC dc,RECT rect,COLORREF color) { HBRUSH b=CreateSolidBrush(color); FillRect(dc,&rect,b); DeleteObject(b); }
-std::wstring ErrorText(DWORD error) {
-    wchar_t* buffer{}; FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER|FORMAT_MESSAGE_FROM_SYSTEM|FORMAT_MESSAGE_IGNORE_INSERTS,nullptr,error,0,reinterpret_cast<wchar_t*>(&buffer),0,nullptr);
-    std::wstring result=buffer?buffer:L"未知错误"; if(buffer) LocalFree(buffer); return result;
-}
+// A row changes width continuously during a drag. Only the two rounded ends
+// need antialiasing, and those pixels are identical across rows at a given DPI.
+class RowBackground {
+    const COLORREF color;
+    HBITMAP ends_{};
+    int radius_{},height_{};
+public:
+    explicit RowBackground(COLORREF value):color(value){}
+    RowBackground(const RowBackground&)=delete;
+    RowBackground& operator=(const RowBackground&)=delete;
+    ~RowBackground(){if(ends_)DeleteObject(ends_);}
+    void Paint(HDC target,RECT card,int radius){
+        const int height=card.bottom-card.top,cap=radius+2;
+        if(card.right-card.left<2*cap||height<=0){RoundFill(target,card,float(radius),color);return;}
+        if(radius!=radius_||height!=height_){
+            if(ends_)DeleteObject(ends_);
+            ends_=nullptr;radius_=radius;height_=height;
+        }
+        HDC dc=CreateCompatibleDC(target);
+        if(!dc){RoundFill(target,card,float(radius),color);return;}
+        const bool fresh=!ends_;
+        if(!ends_)ends_=CreateCompatibleBitmap(target,cap*2,height);
+        auto saved=ends_?SelectObject(dc,ends_):nullptr;
+        if(!saved){
+            DeleteDC(dc);
+            if(ends_){DeleteObject(ends_);ends_=nullptr;}
+            RoundFill(target,card,float(radius),color);return;
+        }
+        if(fresh){
+            RECT tile{0,0,cap*2,height};
+            Fill(dc,tile,Paper);
+            RoundFill(dc,tile,float(radius),color);
+        }
+        BitBlt(target,card.left,card.top,cap,height,dc,0,0,SRCCOPY);
+        BitBlt(target,card.right-cap,card.top,cap,height,dc,cap,0,SRCCOPY);
+        SelectObject(dc,saved);DeleteDC(dc);
+        Fill(target,{card.left+cap,card.top,card.right-cap,card.bottom},color);
+    }
+};
 }
 struct ClipboardHistory::Impl {
     HWND listener{},window{},list{},detail{},detailFrame{},edit{},status{};
     HFONT font{},titleFont{},smallFont{}; HBRUSH paper=CreateSolidBrush(Paper),detailBrush=CreateSolidBrush(DetailPaper);
     shared_ui::PopupShadow shadow{L"PcTool.ClipboardShadow"};
     shared_ui::SlimScrollbar listScroll,detailScroll;
+    RowBackground normalRow{RGB(237,237,237)},selectedRow{RGB(233,241,253)},hoverRow{RGB(229,229,229)};
     int wheelRemainder{},frameDrag{};RECT dragStart{};POINT dragCursor{};
     bool detailOnRight=true; int detailTip=24; uint64_t rowHover{};
     POINT hoverPoint{};bool haveHoverPoint{};
@@ -58,7 +132,7 @@ struct ClipboardHistory::Impl {
     ClipboardHistoryModel model;
     std::shared_ptr<const ClipboardHistoryEntry> shown;
     DWORD readSequence{}; bool haveSequence{}; int retries{}; UINT dpi=96;
-    uint64_t hoverId{},suppressedHover{}; ULONGLONG leaveSince{},feedbackUntil{};
+    uint64_t suppressedHover{}; ULONGLONG leaveSince{},feedbackUntil{};
     static inline thread_local HWND hookWindow{};
     int Dip(int value) const { return MulDiv(value,int(dpi),96); }
     ~Impl() { Shutdown(); DeleteObject(paper); DeleteObject(detailBrush); }
@@ -67,14 +141,18 @@ struct ClipboardHistory::Impl {
         if(m==WM_NCCREATE) { self=static_cast<Impl*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams); SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self)); }
         return self?self->Handle(w,m,wp,lp):DefWindowProcW(w,m,wp,lp);
     }
-    bool Start() {
-        if(listener) return true;
+    bool InitializeUi() {
         Gdiplus::GdiplusStartupInput startup;
         if(!gdiplus && Gdiplus::GdiplusStartup(&gdiplus,&startup,nullptr)!=Gdiplus::Ok) return false;
         for(const auto* name:{L"PcTool.ClipboardListener",L"PcTool.ClipboardHistory",L"PcTool.ClipboardDetail"}) {
             WNDCLASSW wc{}; wc.hInstance=GetModuleHandleW(nullptr); wc.lpfnWndProc=Proc; wc.lpszClassName=name; wc.style=0; wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
             if(!RegisterClassW(&wc) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) return false;
         }
+        return true;
+    }
+    bool Start() {
+        if(listener) return true;
+        if(!InitializeUi())return false;
         listener=CreateWindowExW(0,L"PcTool.ClipboardListener",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),this);
         if(!listener || !AddClipboardFormatListener(listener)) { if(listener) DestroyWindow(listener); listener=nullptr; return false; }
         ReadClipboard(); return true;
@@ -119,7 +197,7 @@ struct ClipboardHistory::Impl {
     void Show() {
         POINT point{}; GetCursorPos(&point); MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(MonitorFromPoint(point,MONITOR_DEFAULTTONEAREST),&mi);
         if(window) {
-            CloseDetail(); hoverId=suppressedHover=rowHover=0;
+            CloseDetail(); suppressedHover=rowHover=0;
             Center(mi.rcWork);
             SetForegroundWindow(window); SetFocus(list); InvalidateRect(list,nullptr,FALSE);
             return;
@@ -137,6 +215,7 @@ struct ClipboardHistory::Impl {
         int width=std::min(Dip(480),int(mi.rcWork.right-mi.rcWork.left)),height=std::min(Dip(112+34*std::clamp<int>(int(model.Entries().size()),3,10)),int(mi.rcWork.bottom-mi.rcWork.top));
         SetWindowPos(window,nullptr,0,0,width,height,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
         Layout(); Refresh(); Center(mi.rcWork); SetForegroundWindow(window); SetFocus(list); SetTimer(window,2,50,nullptr);
+        if(!listener)return;
         // Keep hook dispatch independent of painting, clipboard reads and dialogs.
         HANDLE ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);
         if(ready) {
@@ -155,7 +234,7 @@ struct ClipboardHistory::Impl {
     void CloseDetail() { shown.reset(); if(detailFrame)DestroyWindow(detailFrame);detailFrame=nullptr;if(detail) DestroyWindow(detail); detail=edit=nullptr; leaveSince=0; detailWheelRemainder=0; }
     void Close() {
         if(mouseThread.joinable()) { PostThreadMessageW(mouseThreadId,WM_QUIT,0,0); mouseThread.join(); } mouseThreadId=0;
-        EndFrameDrag(false);CloseDetail();shadow.Close(); if(window) { KillTimer(window,2); DestroyWindow(window); } window=list=status=nullptr; hoverId=suppressedHover=rowHover=0;haveHoverPoint=false;
+        EndFrameDrag(false);CloseDetail();shadow.Close(); if(window) { KillTimer(window,2); DestroyWindow(window); } window=list=status=nullptr; suppressedHover=rowHover=0;haveHoverPoint=false;
     }
     bool InWindows(HWND target) const { return target && (target==window || target==detailFrame || IsChild(window,target) || (detail && (target==detail || IsChild(detail,target)))); }
     static LRESULT CALLBACK MouseProc(int code,WPARAM wp,LPARAM lp) {
@@ -177,8 +256,7 @@ struct ClipboardHistory::Impl {
         SendMessageW(list,WM_SETREDRAW,FALSE,0); SendMessageW(list,LB_RESETCONTENT,0,0);
         int i=0;
         for(const auto& e:model.Entries()) {
-            const auto summary=ClipboardHistoryModel::Summary(e->text);
-            SendMessageW(list,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(summary.c_str())); SendMessageW(list,LB_SETITEMDATA,i,LPARAM(e->id));
+            SendMessageW(list,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(e->summary.c_str())); SendMessageW(list,LB_SETITEMDATA,i,LPARAM(e->id));
             if(e->id==selected) SendMessageW(list,LB_SETCURSEL,i,0);
             if(e->id==top) SendMessageW(list,LB_SETTOPINDEX,i,0);
             ++i;
@@ -205,7 +283,7 @@ struct ClipboardHistory::Impl {
         if(GetCapture()==window)ReleaseCapture();
     }
     void MoveFrame() {
-        POINT cursor{};GetCursorPos(&cursor);RECT r=dragStart;
+        POINT cursor{};if(!GetCursorPos(&cursor))return;RECT r=dragStart;
         const int dx=cursor.x-dragCursor.x,dy=cursor.y-dragCursor.y;
         if(frameDrag==HTCAPTION)OffsetRect(&r,dx,dy);
         else {
@@ -217,7 +295,10 @@ struct ClipboardHistory::Impl {
         MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromPoint(cursor,MONITOR_DEFAULTTONEAREST),&mi);RECT work=mi.rcWork;InflateRect(&work,-Dip(14),-Dip(14));
         int width=std::min(int(r.right-r.left),int(work.right-work.left)),height=std::min(int(r.bottom-r.top),int(work.bottom-work.top));
         r.left=std::clamp<int>(r.left,work.left,work.right-width);r.top=std::clamp<int>(r.top,work.top,work.bottom-height);
-        SetWindowPos(window,nullptr,r.left,r.top,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+        RECT current{};GetWindowRect(window,&current);
+        const bool resize=width!=current.right-current.left||height!=current.bottom-current.top;
+        if(!resize&&r.left==current.left&&r.top==current.top)return;
+        SetWindowPos(window,nullptr,r.left,r.top,width,height,SWP_NOZORDER|SWP_NOACTIVATE|(resize?SWP_NOCOPYBITS:SWP_NOSIZE));
     }
     void SyncListScroll() {
         if(!list||!listScroll.Window())return;RECT r{};GetClientRect(list,&r);
@@ -225,7 +306,7 @@ struct ClipboardHistory::Impl {
         listScroll.Update(int(SendMessageW(list,LB_GETCOUNT,0,0)),std::max(1,int(r.bottom)/row),int(SendMessageW(list,LB_GETTOPINDEX,0,0)),dpi);
     }
     void ScrollListTo(int position) {
-        CloseDetail();hoverId=rowHover=suppressedHover=0;
+        CloseDetail();rowHover=suppressedHover=0;
         SendMessageW(list,LB_SETTOPINDEX,std::clamp(position,0,listScroll.Maximum()),0);SyncListScroll();InvalidateRect(list,nullptr,FALSE);
     }
     void WheelList(WPARAM wp) {
@@ -252,21 +333,24 @@ struct ClipboardHistory::Impl {
     }
     void Layout() {
         if(!list) return; RECT r{}; GetClientRect(window,&r);
-        SetWindowRgn(window,CreateRoundRectRgn(0,0,r.right+1,r.bottom+1,Dip(16),Dip(16)),FALSE);
+        HRGN shape=CreateRoundRectRgn(0,0,r.right+1,r.bottom+1,Dip(16),Dip(16));
+        if(shape&&!SetWindowRgn(window,shape,FALSE))DeleteObject(shape);
         const UINT flags=SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW|SWP_NOCOPYBITS;
         const int height=std::max(1L,r.bottom-Dip(HistoryListTop+40));
         HDWP layout=BeginDeferWindowPos(3);
         if(layout) layout=DeferWindowPos(layout,list,nullptr,Dip(12),Dip(HistoryListTop),std::max(1L,r.right-Dip(24)),height,flags);
         if(layout) layout=DeferWindowPos(layout,listScroll.Window(),nullptr,r.right-Dip(9),Dip(HistoryListTop),Dip(6),height,flags);
         if(layout) layout=DeferWindowPos(layout,status,nullptr,Dip(18),r.bottom-Dip(28),std::max(1L,r.right-Dip(36)),Dip(20),flags);
-        if(layout) EndDeferWindowPos(layout);
-        else {
+        if(!layout||!EndDeferWindowPos(layout)){
             SetWindowPos(list,nullptr,Dip(12),Dip(HistoryListTop),std::max(1L,r.right-Dip(24)),height,flags);
             SetWindowPos(listScroll.Window(),nullptr,r.right-Dip(9),Dip(HistoryListTop),Dip(6),height,flags);
             SetWindowPos(status,nullptr,Dip(18),r.bottom-Dip(28),std::max(1L,r.right-Dip(36)),Dip(20),flags);
         }
-        SyncListScroll();shadow.Sync(window,dpi);
-        RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+        SyncListScroll();
+        // Child moves suppress painting. Commit the whole composited frame
+        // before the next drag message can expose another unpainted edge.
+        RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+        shadow.Sync(window,dpi);
     }
     void DrawDetailFrame() {
         if(!detailFrame)return;RECT r{};GetWindowRect(detail,&r);const int width=r.right-r.left,height=r.bottom-r.top;
@@ -300,7 +384,7 @@ struct ClipboardHistory::Impl {
         RECT bounds{};
         if(SendMessageW(list,LB_GETITEMRECT,row,reinterpret_cast<LPARAM>(&bounds))==LB_ERR) return false;
         bounds=RowTextRect(bounds);
-        const auto summary=ClipboardHistoryModel::Summary(entry.text);
+        const auto& summary=entry.summary;
         // Summary also limits very large entries before the drawing ellipsis.
         if(entry.text.size()>1024 && summary.size()>=1024) return true;
         HDC dc=GetDC(list); if(!dc) return false;
@@ -310,7 +394,7 @@ struct ClipboardHistory::Impl {
         return measured.right-measured.left>bounds.right-bounds.left;
     }
     void ShowDetail(std::shared_ptr<const ClipboardHistoryEntry> entry) {
-        if(shown && shown->id==entry->id) return;
+        if(shown==entry) return;
         CloseDetail(); shown=std::move(entry);
         RECT root{}; GetWindowRect(window,&root); MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&mi);
         HDC dc=GetDC(window); auto old=SelectObject(dc,font);
@@ -338,6 +422,7 @@ struct ClipboardHistory::Impl {
         SetWindowSubclass(edit,ChildProc,1,reinterpret_cast<DWORD_PTR>(this)); DetailLayout(); ShowWindow(detail,SW_SHOWNOACTIVATE);
     }
     void Hover() {
+        if(frameDrag)return;
         SyncListScroll();SyncDetailScroll();
         if(detail&&GetCapture()==edit)return;
         POINT screen{}; GetCursorPos(&screen); HWND hit=WindowFromPoint(screen);
@@ -352,11 +437,9 @@ struct ClipboardHistory::Impl {
         const auto now=GetTickCount64();
         if(id) {
             auto entry=Entry(id);
-            if(!entry || !NeedsDetail(*entry,row)) { CloseDetail(); hoverId=id; return; }
+            if(!entry || !NeedsDetail(*entry,row)) { CloseDetail(); return; }
+            ShowDetail(entry); leaveSince=0;
         }
-        if(id && shown && id==shown->id) { leaveSince=0; return; }
-        hoverId=id;
-        if(id) { if(auto entry=Entry(id)) ShowDetail(entry); leaveSince=0; }
         else if(detail) { if(!leaveSince) leaveSince=now; if(now-leaveSince>=400) CloseDetail(); }
     }
     void CopySelected() {
@@ -424,7 +507,11 @@ struct ClipboardHistory::Impl {
             if(m==WM_KEYDOWN&&wp==VK_ESCAPE){if(frameDrag)EndFrameDrag(true);else Close();return 0;}
             if(m==WM_CANCELMODE){EndFrameDrag(true);return 0;}
             if(m==WM_CAPTURECHANGED){frameDrag=0;}
-            if(m==WM_WINDOWPOSCHANGED||m==WM_SHOWWINDOW)shadow.Sync(window,dpi);
+            if(m==WM_WINDOWPOSCHANGED){
+                const UINT flags=reinterpret_cast<WINDOWPOS*>(lp)->flags;
+                // DefWindowProc dispatches WM_SIZE for size changes.
+                if((flags&SWP_NOSIZE)&&(!(flags&SWP_NOMOVE)||(flags&(SWP_SHOWWINDOW|SWP_HIDEWINDOW))))shadow.Sync(window,dpi);
+            }
             if(m==WM_MOUSEWHEEL){WheelList(wp);return 0;}
         }
         if(w==detail&&m==WM_MOUSEWHEEL){WheelDetail(wp);return 0;}
@@ -444,16 +531,19 @@ struct ClipboardHistory::Impl {
         if(m==WM_ERASEBKGND) return 1;
         if(m==WM_PAINT) {
             PAINTSTRUCT ps{}; HDC dc=BeginPaint(w,&ps); RECT r{}; GetClientRect(w,&r);
-            HDC buffer=CreateCompatibleDC(dc); HBITMAP bitmap=CreateCompatibleBitmap(dc,std::max(1L,r.right),std::max(1L,r.bottom)); auto old=SelectObject(buffer,bitmap);
-            Fill(buffer,r,w==detail?Transparent:Paper);
             if(w==detail) {
+                HDC buffer=CreateCompatibleDC(dc); HBITMAP bitmap=CreateCompatibleBitmap(dc,std::max(1L,r.right),std::max(1L,r.bottom)); auto old=SelectObject(buffer,bitmap);
+                Fill(buffer,r,Transparent);
                 RECT body=r; if(detailOnRight) body.left+=Dip(8); else body.right-=Dip(8);
                 RoundFill(buffer,body,float(Dip(6)),DetailPaper);
-                Gdiplus::Graphics g(buffer); g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                {Gdiplus::Graphics g(buffer); g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                 float edge=float(detailOnRight?body.left:body.right),tip=float(detailOnRight?0:r.right);
                 Gdiplus::PointF points[]={{edge,float(detailTip-Dip(7))},{tip,float(detailTip)},{edge,float(detailTip+Dip(7))}};
-                Gdiplus::SolidBrush brush(Gdiplus::Color(255,102,102,102)); g.FillPolygon(&brush,points,3);
+                Gdiplus::SolidBrush brush(Gdiplus::Color(255,102,102,102)); g.FillPolygon(&brush,points,3);}
+                BitBlt(dc,0,0,r.right,r.bottom,buffer,0,0,SRCCOPY); SelectObject(buffer,old); DeleteObject(bitmap); DeleteDC(buffer);
             } else if(w==window) {
+                // WS_EX_COMPOSITED already buffers the parent and its children.
+                HDC buffer=dc; FillRect(dc,&ps.rcPaint,paper);
                 SetBkMode(buffer,TRANSPARENT); SetTextColor(buffer,RGB(31,38,50)); auto saved=SelectObject(buffer,titleFont);
                 RECT title{Dip(18),Dip(8),r.right-Dip(18),Dip(35)};
                 RECT titleMeasure{}; DrawTextW(buffer,L"剪切板历史",-1,&titleMeasure,DT_SINGLELINE|DT_CALCRECT);
@@ -464,7 +554,7 @@ struct ClipboardHistory::Impl {
                 if(sub.right>sub.left) DrawTextW(buffer,count.c_str(),-1,&sub,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
                 SelectObject(buffer,saved);
             }
-            GetClientRect(w,&r); BitBlt(dc,0,0,r.right,r.bottom,buffer,0,0,SRCCOPY); SelectObject(buffer,old); DeleteObject(bitmap); DeleteDC(buffer); EndPaint(w,&ps); return 0;
+            EndPaint(w,&ps); return 0;
         }
         if(m==WM_DRAWITEM) {
             auto* item=reinterpret_cast<DRAWITEMSTRUCT*>(lp);
@@ -472,10 +562,11 @@ struct ClipboardHistory::Impl {
             auto entry=Entry(uint64_t(item->itemData)); if(!entry) return TRUE;
             Fill(item->hDC,item->rcItem,Paper); RECT card=item->rcItem; InflateRect(&card,-Dip(2),-Dip(2));
             const bool selected=(item->itemState&ODS_SELECTED)!=0;
-            RoundFill(item->hDC,card,float(Dip(8)),selected?RGB(233,241,253):rowHover==entry->id?RGB(229,229,229):RGB(237,237,237));
+            auto& background=selected?selectedRow:(rowHover==entry->id?hoverRow:normalRow);
+            background.Paint(item->hDC,card,Dip(8));
             if(selected) { RECT mark{card.left,card.top+Dip(7),card.left+Dip(3),card.bottom-Dip(7)}; RoundFill(item->hDC,mark,float(Dip(1)),RGB(72,126,224)); }
             RECT r=RowTextRect(item->rcItem); auto old=SelectObject(item->hDC,font); SetBkMode(item->hDC,TRANSPARENT); SetTextColor(item->hDC,RGB(96,98,102));
-            auto text=ClipboardHistoryModel::Summary(entry->text); DrawTextW(item->hDC,text.c_str(),int(text.size()),&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+            const auto& text=entry->summary; DrawTextW(item->hDC,text.c_str(),int(text.size()),&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
             SelectObject(item->hDC,old); return TRUE;
         }
         return DefWindowProcW(w,m,wp,lp);
@@ -484,5 +575,11 @@ struct ClipboardHistory::Impl {
 ClipboardHistory::ClipboardHistory():impl_(std::make_unique<Impl>()) {}
 ClipboardHistory::~ClipboardHistory()=default;
 bool ClipboardHistory::Start() { return impl_->Start(); }
+#ifdef PCTOOL_CLIPBOARD_FIXTURE
+void ClipboardHistory::AddFixtureText(std::wstring text) {
+    if(!impl_->gdiplus&&!impl_->InitializeUi())throw std::runtime_error("cannot initialize popup");
+    if(impl_->model.Add(std::move(text)))impl_->Refresh();
+}
+#endif
 void ClipboardHistory::Show() { impl_->Show(); }
 void ClipboardHistory::Shutdown() { impl_->Shutdown(); }

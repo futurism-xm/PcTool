@@ -31,6 +31,8 @@ private:
     HWND window_{};std::function<void(int)> changed_;
     int total_{},page_{},position_{},grab_{};UINT dpi_{96};COLORREF background_{};bool dragging_{};
 };
+// Fill a top-down premultiplied BGRA surface for a rounded popup.
+void DrawPopupShadow(uint32_t* pixels,int width,int height,int margin,int radius);
 // A separate layered owned window leaves the popup client and native EDIT opaque.
 class PopupShadow {
 public:

@@ -34,6 +34,28 @@ LRESULT CALLBACK SlimScrollbar::Proc(HWND w,UINT m,WPARAM wp,LPARAM lp){
 PopupShadow::~PopupShadow(){Close();}
 void PopupShadow::Close(){if(window_)DestroyWindow(window_);window_=nullptr;width_=height_=margin_=0;}
 void PopupShadow::Hide(){if(window_)ShowWindow(window_,SW_HIDE);}
+// Only the rounded corners vary in both axes. Extend their last column/row
+// along the straight edges, then mirror to preserve the original pixel centers.
+void DrawPopupShadow(uint32_t* pixels,int width,int height,int margin,int radius){
+    if(!pixels||width<=0||height<=0||margin<=0||radius<0)return;
+    const int extent=margin+radius;
+    const int lastX=std::min(extent,(width-1)/2),lastY=std::min(extent,(height-1)/2);
+    const double sigma=margin/2.4;
+    for(int y=0;y<=lastY;++y){
+        auto* row=pixels+size_t(y)*width;
+        const double qy=extent-y-0.5;
+        for(int x=0;x<=lastX;++x){
+            const double qx=extent-x-0.5;
+            const double distance=std::hypot(std::max(qx,0.0),std::max(qy,0.0))+std::min(std::max(qx,qy),0.0)-radius;
+            const auto alpha=distance>=0?uint32_t(40.0*std::exp(-distance*distance/(2*sigma*sigma))):0u;
+            row[x]=row[width-1-x]=alpha<<24;
+        }
+        std::fill(row+lastX,row+width-lastX,uint32_t(row[lastX]));
+        if(y!=height-1-y)std::copy_n(row,width,pixels+size_t(height-1-y)*width);
+    }
+    const auto* middle=pixels+size_t(lastY)*width;
+    for(int y=lastY+1;y<height-1-lastY;++y)std::copy_n(middle,width,pixels+size_t(y)*width);
+}
 void PopupShadow::Sync(HWND owner,UINT dpi){
     if(!IsWindowVisible(owner)||IsIconic(owner)){Hide();return;}
     if(!window_){
@@ -43,22 +65,17 @@ void PopupShadow::Sync(HWND owner,UINT dpi){
         window_=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,wc.lpszClassName,L"",WS_POPUP,0,0,0,0,owner,nullptr,wc.hInstance,nullptr);
     }
     RECT r{};GetWindowRect(owner,&r);const int margin=MulDiv(14,dpi,96),width=r.right-r.left+2*margin,height=r.bottom-r.top+2*margin;
+    if(!window_||width<=0||height<=0||margin<=0)return;
     if(width!=width_||height!=height_||margin!=margin_){
         BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=width;info.bmiHeader.biHeight=-height;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
-        void* pixels{};HDC dc=CreateCompatibleDC(nullptr);HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0);if(!bitmap){DeleteDC(dc);return;}
-        auto old=SelectObject(dc,bitmap);auto* data=static_cast<uint32_t*>(pixels);
-        const double radius=double(MulDiv(8,dpi,96)),sigma=double(margin)/2.4;
-        for(int y=0;y<height;++y)for(int x=0;x<width;++x){
-            const double qx=std::abs(x+0.5-width/2.0)-(width/2.0-margin-radius);
-            const double qy=std::abs(y+0.5-height/2.0)-(height/2.0-margin-radius);
-            const double distance=std::hypot(std::max(qx,0.0),std::max(qy,0.0))+std::min(std::max(qx,qy),0.0)-radius;
-            // Fully transparent interior also protects the content if Windows reorders an owned window.
-            const auto alpha=distance>=0?uint32_t(40.0*std::exp(-distance*distance/(2*sigma*sigma))):0u;
-            data[y*width+x]=alpha<<24;
-        }
+        void* pixels{};HDC dc=CreateCompatibleDC(nullptr);HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0);if(!bitmap){DeleteDC(dc);Hide();return;}
+        auto old=SelectObject(dc,bitmap);
+        DrawPopupShadow(static_cast<uint32_t*>(pixels),width,height,margin,MulDiv(8,dpi,96));
         POINT target{r.left-margin,r.top-margin},source{};SIZE size{width,height};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
-        UpdateLayeredWindow(window_,nullptr,&target,&size,dc,&source,0,&blend,ULW_ALPHA);
-        SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);width_=width;height_=height;margin_=margin;
+        const BOOL updated=UpdateLayeredWindow(window_,nullptr,&target,&size,dc,&source,0,&blend,ULW_ALPHA);
+        SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
+        if(!updated){Hide();return;}
+        width_=width;height_=height;margin_=margin;
     }
     SetWindowPos(window_,owner,r.left-margin,r.top-margin,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }

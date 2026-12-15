@@ -24,6 +24,7 @@ public:
 private:
     struct Row {const uint32_t* sides;const uint32_t* body;};
     Row FindRow(int y)const;
+    bool OverlapMatches(const Image& frame,RECT body,int nextY)const;
     struct Strip { int begin{}; Image image; };
     Image first_,previous_,footer_;
     std::vector<Strip> strips_; // Nonoverlapping body intervals, sorted by begin.

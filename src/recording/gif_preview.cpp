@@ -28,7 +28,7 @@ class GifPreview final : public RecordingPreview {
         auto dc=CreateCompatibleDC(target); auto bitmap=CreateCompatibleBitmap(target,r.right,r.bottom); auto old=SelectObject(dc,bitmap);
         FillRect(dc,&r,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         if(image_) {
-            Gdiplus::Graphics g(dc); const float available=std::max(1,int(r.bottom)-Dip(60));
+            Gdiplus::Graphics g(dc); const float available=float(std::max(1,int(r.bottom)-Dip(60)));
             const float scale=std::min(float(r.right)/image_->GetWidth(),available/image_->GetHeight());
             const float w=image_->GetWidth()*scale,h=image_->GetHeight()*scale;
             g.DrawImage(image_.get(),Gdiplus::RectF((r.right-w)/2,(available-h)/2,w,h));

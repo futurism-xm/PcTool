@@ -28,6 +28,7 @@ namespace {
 constexpr int Input=1101,Pin=1102,ResultBase=1120;
 constexpr UINT_PTR StatusTip=1200;
 constexpr UINT_PTR Poll=41,NoticeTimer=42;
+constexpr UINT NormalPollMs=30;
 constexpr UINT CheckInactive=WM_APP+79;
 constexpr ULONG_PTR CopyInputTag=0x50435443;
 struct OcrCompletion {uint64_t revision{};std::wstring text,error;};
@@ -155,7 +156,23 @@ struct TranslationController::Impl {
     }
 
     void ResetResults(){submission.Reset();headerHover=-1;if(editor)RefreshResults();}
-    void RefreshResults(){const bool previousLayout=layingOut;layingOut=true;for(size_t i=0;i<results.size();++i){if(capture::WindowText(results[i])!=submission.cards[i].text){CHARRANGE selection{};POINT scroll{};SendMessageW(results[i],EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&selection));SendMessageW(results[i],EM_GETSCROLLPOS,0,reinterpret_cast<LPARAM>(&scroll));SetWindowTextW(results[i],submission.cards[i].text.c_str());SendMessageW(results[i],EM_EXSETSEL,0,reinterpret_cast<LPARAM>(&selection));SendMessageW(results[i],EM_SETSCROLLPOS,0,reinterpret_cast<LPARAM>(&scroll));}}layingOut=previousLayout;Layout();}
+    void RefreshResults(){
+        const bool previousLayout=layingOut;
+        layingOut=true;
+        for(size_t i=0;i<results.size();++i){
+            const HWND result=results[i];
+            if(capture::WindowText(result)==submission.cards[i].text)continue;
+            CHARRANGE selectedRange{};
+            POINT scroll{};
+            SendMessageW(result,EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&selectedRange));
+            SendMessageW(result,EM_GETSCROLLPOS,0,reinterpret_cast<LPARAM>(&scroll));
+            SetWindowTextW(result,submission.cards[i].text.c_str());
+            SendMessageW(result,EM_EXSETSEL,0,reinterpret_cast<LPARAM>(&selectedRange));
+            SendMessageW(result,EM_SETSCROLLPOS,0,reinterpret_cast<LPARAM>(&scroll));
+        }
+        layingOut=previousLayout;
+        Layout();
+    }
     void Submit(){
         const auto text=capture::WindowText(editor);
         if(text.find_first_not_of(L" \t\r\n")==std::wstring::npos){SetStatus(L"请输入单词或文字。");return;}
@@ -351,7 +368,7 @@ struct TranslationController::Impl {
         }
         RebuildResults();
         SetWindowPos(window,nullptr,0,0,Dip(PopupStyle::Width),Dip(330),SWP_NOZORDER|SWP_NOMOVE|SWP_NOACTIVATE);
-        SetTimer(window,Poll,30,nullptr);Layout();
+        SetTimer(window,Poll,NormalPollMs,nullptr);Layout();
     }
     void Show(bool focus=true){
         ++visibilityRevision;passive=!focus;activated=focus;userSwitch=false;Trace(focus?L"show-active":L"show-passive");
@@ -406,11 +423,22 @@ struct TranslationController::Impl {
     void StopCopyWatch(){
         copySource.Reset();
         inputWatch.EndCopy();
-        if(copyListening&&window)RemoveClipboardFormatListener(window);copyListening=false;readRetry=false;transferringFocus=false;copyInputPending=false;
+        if(copyListening&&window){
+            RemoveClipboardFormatListener(window);
+            SetTimer(window,Poll,NormalPollMs,nullptr);
+        }
+        copyListening=false;readRetry=false;transferringFocus=false;copyInputPending=false;
     }
     void StopVisibilityWatch(){inputWatch.Stop();}
     void StartVisibilityWatch(){inputWatch.Invocation(visibilityRevision);inputWatch.Start(window);}
-    bool WatchCopy(){copyInputSerial=inputWatch.Serial();copyListening=AddClipboardFormatListener(window)!=FALSE;return copyListening;}
+    bool WatchCopy(){
+        copyInputSerial=inputWatch.Serial();
+        copyListening=AddClipboardFormatListener(window)!=FALSE;
+        // Key release, menu checks and dispatch span separate message turns.
+        // Use the shorter interval only for this bounded clipboard request.
+        if(copyListening)SetTimer(window,Poll,USER_TIMER_MINIMUM,nullptr);
+        return copyListening;
+    }
     void FromSelection(bool fromMenu=false,shared_platform::MenuSource menuSource={}){
         Trace(L"Alt+E");++visibilityRevision;passive=true;activated=false;
         HWND original=fromMenu?menuSource.window:GetForegroundWindow();

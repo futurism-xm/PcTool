@@ -42,6 +42,52 @@ int main() {
         Image page=Pattern(180,1000);
         ScrollStitcher stitch;
         auto first=page.Crop(0,0,180,200),second=page.Crop(0,65,180,200);
+        // A larger adjacent scrolling feed must not win over the wheel target.
+        {
+            auto panels=[&](int target,int feed,int feedLeft=120){
+                Image image(720,200);
+                for(int y=0;y<200;++y){
+                    auto* row=image.pixels.data()+y*720;
+                    std::copy_n(page.pixels.data()+(target+y)*180,100,row);
+                    for(int x=feedLeft;x<720;++x)row[x]=page.pixels[(feed+y)*180+x%180];
+                }
+                return image;
+            };
+            ScrollStitcher focused;focused.Push(panels(0,0));
+            const auto outcome=focused.Push(panels(41,79),POINT{63,91});
+            Require(outcome==StitchResult::Appended&&focused.Analysis().displacement==41&&focused.Analysis().region.right==100,"other feed displaced the anchored body");
+            const auto output=focused.Flatten();
+            for(int y=0;y<241;++y)Require(std::equal(output.pixels.begin()+y*720,output.pixels.begin()+y*720+100,page.pixels.begin()+y*180),"anchored seam pixels");
+            ScrollStitcher touching;touching.Push(panels(0,0,100));
+            Require(touching.Push(panels(41,79,100),POINT{63,91})==StitchResult::Appended&&touching.Analysis().region.right==100,"movement leaked into touching viewport");
+            ScrollStitcher stationary;stationary.Push(panels(0,0));
+            Require(stationary.Push(panels(0,79),POINT{63,91})==StitchResult::RegionChanged&&!stationary.Analysis().locked,"unrelated panel locked while target stationary");
+        }
+        // The best displacement of an otherwise perfectly matching frame is
+        // unsafe when the content just before the join has reflowed.
+        for(bool reverse:{false,true}){
+            ScrollStitcher reflow;
+            reflow.Push(page.Crop(0,250,180,200));
+            const int step=reverse?-50:50;
+            Require(reflow.Push(page.Crop(0,250+step,180,200))==(reverse?StitchResult::Prepended:StitchResult::Appended),"initial scroll before reflow");
+            const auto before=reflow.Flatten();
+            auto changed=page.Crop(0,250+2*step,180,200);
+            const int edge=reverse?50:138;
+            for(int y=edge;y<edge+12;++y)std::copy_n(page.pixels.data()+(250+2*step+y+3)*180+24,132,changed.pixels.data()+y*180+24);
+            const auto result=reflow.Push(changed);
+            Require((result==StitchResult::Unmatched||result==StitchResult::RegionChanged)&&reflow.Analysis().currentY==step&&reflow.Flatten().pixels==before.pixels,"reflow at seam must not corrupt the accumulated image");
+            Require(reflow.Push(page.Crop(0,250+2*step,180,200))==(reverse?StitchResult::Prepended:StitchResult::Appended),"recovery after seam conflict");
+        }
+        // A revisit before crossing the old lower edge places the actual join
+        // outside the immediately preceding frame.
+        {
+            ScrollStitcher crossed;crossed.Push(first);crossed.Push(second);
+            Require(crossed.Push(first)==StitchResult::Revisited,"return to first viewport");
+            auto jumped=page.Crop(0,95,180,200);
+            for(int y=160;y<170;++y)std::copy_n(page.pixels.data()+(95+y+3)*180,180,jumped.pixels.data()+y*180);
+            Require(crossed.Push(jumped)==StitchResult::Unmatched&&crossed.Analysis().currentY==0&&crossed.Height()==265,"old strip conflict was missed");
+            Require(crossed.Push(page.Crop(0,95,180,200))==StitchResult::Appended&&crossed.Flatten().pixels==page.Crop(0,0,180,295).pixels,"revisit recovery seam");
+        }
         Require(stitch.Push(first)==StitchResult::First,"first frame");
         Require(stitch.Push(first)==StitchResult::Unchanged,"duplicate frame");
         Require(stitch.Push(second)==StitchResult::Appended,"scroll append");
@@ -55,6 +101,7 @@ int main() {
         Require(animated.Push(noisy)==StitchResult::Appended,"animated sidebar does not break alignment");
         Require(stitch.Push(page.Crop(0,800,180,200))==StitchResult::Unmatched,"no overlap rejected");
         auto preview=stitch.Preview(90,100);
+        Require(stitch.Preview(0,100).Empty()&&stitch.Preview(100,-1).Empty(),"invalid preview must not divide by zero");
         Require(preview.width<=90 && preview.height<=100,"bounded preview");
         ScrollStitcher limited(180*240*4);
         limited.Push(first); Require(limited.Push(second)==StitchResult::Limit,"memory limit");

@@ -78,7 +78,7 @@ public static class PcToolDirectoryLockFixture {
  Run-Action $root 'Finalize' 2
  Check (Test-Path -LiteralPath (Join-Path $root '.pctool-uninstalling')) 'Directory lock lost uninstall state'
  $jobDirectory=@(Get-ChildItem -LiteralPath (Get-CleanupStore $namespace) -Directory)[0].FullName
- $job=Get-Content -LiteralPath (Join-Path $jobDirectory 'job.json') -Raw|ConvertFrom-Json
+ $job=Get-Content -LiteralPath (Join-Path $jobDirectory 'job.json') -Raw -Encoding UTF8|ConvertFrom-Json
  $scheduler=Open-CleanupScheduler $namespace
  Wait-For {$scheduler.Folder.GetTask($job.TaskName).State -ne 4} 'Directory-lock worker stayed running'
  $held.Dispose();$held=$null
@@ -97,7 +97,7 @@ public static class PcToolDirectoryLockFixture {
  $store=Get-CleanupStore $namespace
  $jobs=@(Get-ChildItem -LiteralPath $store -Directory)
  Check ($jobs.Count -eq 1) 'Pending cleanup job missing'
- $job=Get-Content -LiteralPath (Join-Path $jobs[0].FullName 'job.json') -Raw|ConvertFrom-Json
+ $job=Get-Content -LiteralPath (Join-Path $jobs[0].FullName 'job.json') -Raw -Encoding UTF8|ConvertFrom-Json
  $scheduler=Open-CleanupScheduler $namespace
  Wait-For {(Test-Path -LiteralPath (Join-Path $jobs[0].FullName 'last-result.txt')) -and $scheduler.Folder.GetTask($job.TaskName).State -ne 4} 'Worker did not complete pending attempt'
  $held.Dispose();$held=$null
@@ -123,7 +123,7 @@ public static class PcToolDirectoryLockFixture {
  Check (Test-Path -LiteralPath $old) 'Record deleted the previous mapped copy'
  Run-Action $root 'Install' 2
  $jobDirectory=@(Get-ChildItem -LiteralPath (Get-CleanupStore $namespace) -Directory)[0].FullName
- $job=Get-Content -LiteralPath (Join-Path $jobDirectory 'job.json') -Raw|ConvertFrom-Json
+ $job=Get-Content -LiteralPath (Join-Path $jobDirectory 'job.json') -Raw -Encoding UTF8|ConvertFrom-Json
  Check ($job.Kind -eq 'upgrade' -and $job.Entries.Count -eq 1) 'Upgrade job includes non-old files'
  $held.Dispose();$held=$null
  $scheduler=Open-CleanupScheduler $namespace

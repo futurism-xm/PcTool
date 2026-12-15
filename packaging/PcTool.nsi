@@ -4,10 +4,12 @@
 !include "x64.nsh"
 !include "FileFunc.nsh"
 Name "PcTool"
-VIProductVersion "0.1.2.0"
+!getdllversion "${STAGE}\PcTool.exe" APP_VER_
+!define APP_VERSION "${APP_VER_1}.${APP_VER_2}.${APP_VER_3}"
+VIProductVersion "${APP_VERSION}.${APP_VER_4}"
 VIAddVersionKey /LANG=2052 "ProductName" "PcTool"
-VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.2"
-VIAddVersionKey /LANG=2052 "FileVersion" "0.1.2.0"
+VIAddVersionKey /LANG=2052 "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VERSION}.${APP_VER_4}"
 VIAddVersionKey /LANG=2052 "FileDescription" "PcTool Setup"
 OutFile "${OUTPUT}"
 InstallDir "$PROGRAMFILES64\PcTool"
@@ -94,12 +96,15 @@ FunctionEnd
     MessageBox MB_ICONSTOP "无法验证安装目录或初始化互斥锁。操作未完成。" /SD IDOK
     Abort
   ${EndIf}
-  System::Call 'kernel32::CreateMutexW(p 0, i 0, w r1) p.s'
+  ; A SYSTEM cleanup worker may already own the mutex. Only request
+  ; SYNCHRONIZE | MUTEX_MODIFY_STATE for WaitForSingleObject / ReleaseMutex.
+  System::Call 'kernel32::CreateMutexExW(p 0, w r1, i 0, i 0x00100001) p.s ?e'
+  Pop $6
   Pop $InstallMutex
   ${If} $InstallMutex P= 0
     !insertmacro FinishTransaction
     SetErrorLevel 1
-    MessageBox MB_ICONSTOP "无法创建安装目录互斥锁，请稍后重试。" /SD IDOK
+    MessageBox MB_ICONSTOP "无法打开安装目录互斥锁（Windows 错误 $6），请稍后重试。" /SD IDOK
     Abort
   ${EndIf}
   System::Call 'kernel32::WaitForSingleObject(p $InstallMutex, i 30000) i.r0'
@@ -244,7 +249,7 @@ Section "PcTool 与完整 7-Zip" Main
   SetRegView 64
   WriteRegStr HKLM "Software\PcToolInstaller" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PcTool" "DisplayName" "PcTool（含 7-Zip）"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PcTool" "DisplayVersion" "0.1.2"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PcTool" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PcTool" "DisplayIcon" "$INSTDIR\PcTool.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PcTool" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PcTool" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
